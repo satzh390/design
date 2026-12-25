@@ -1,7 +1,7 @@
-# DDIA — Deep Revision Guide Through Transactions
+# DDIA — Deep Revision Guide Through Stream Processing
 
 > **Book:** *Designing Data-Intensive Applications* — Martin Kleppmann (first edition).
-> **Coverage:** Chapters 1–7: Reliable, Scalable, and Maintainable Applications; Data Models and Query Languages; Storage and Retrieval; Encoding and Evolution; Replication; Partitioning; Transactions.
+> **Coverage:** Chapters 1–11: Foundations; data models; storage and retrieval; encoding and evolution; replication; partitioning; transactions; distributed-systems trouble; consistency and consensus; batch processing; and stream processing.
 > **Purpose:** Reconstruct the important ideas after reading. This is a revision guide, not a replacement for the book. It emphasizes mechanisms, execution flows, examples, trade-offs, and distinctions that are easy to confuse.
 >
 > **How to use:** Read a section, close it, explain the mechanism aloud, then use the recall questions at the end. Do not memorize isolated definitions; remember the problem each technique solves and the cost it introduces.
@@ -12,7 +12,7 @@
 
 A data-intensive application is one where the central challenge is managing data: storing it, retrieving it, moving it, processing it, and keeping it correct as load and failures increase.
 
-The first seven chapters build a connected picture:
+The first eleven chapters build a connected picture:
 
 ```text
 Application requirements
@@ -2479,5 +2479,758 @@ DATA-INTENSIVE APPLICATIONS
 16. **2PL:** block conflicts with locks.
 17. **SSI:** detect dangerous dependencies and abort when necessary.
 18. **Distributed workflows:** a local DB transaction does not include external services.
+
+> **Use this guide to reconstruct the concepts. Return to DDIA when you need the full derivation, implementation details, or examples beyond this revision scope.**
+
+
+---
+
+# 8. The Trouble with Distributed Systems
+
+A distributed system is a group of independent computers coordinating over a network. Each process has only a partial, delayed view of the others. The central challenge is that communication and timing are uncertain, so a component failure can be difficult to distinguish from a slow response.
+
+## 8.1 Partial failure
+
+A local function call either returns or the process fails visibly. A remote call can time out even though the remote operation succeeded.
+
+~~~text
+Client                 Server
+  |                       |
+  |------ request ------->|
+  |                       | performs write
+  |                       | commits
+  |<---- response --------X response is lost
+  |
+  | timeout
+~~~
+
+From the timeout alone, the client cannot distinguish:
+1. The request never reached the server.
+2. The server received it but failed before doing the operation.
+3. The server performed the operation, but the response was lost.
+4. The server is slow and may respond later.
+
+A timeout means the caller stopped waiting. It does not prove that the operation did not happen.
+
+### Retries and idempotency
+
+Retrying a payment after a timeout can charge a customer twice if the first request actually succeeded. Use a stable idempotency key for one logical operation, durable operation status, deduplication at the service that owns the side effect, and bounded retries with backoff and jitter.
+
+Idempotency means repeating the same logical operation has the same effect as performing it once. It does not make every operation safe to retry automatically.
+
+## 8.2 Unreliable networks and partitions
+
+Messages can be lost, delayed, duplicated by retries, or delivered after newer messages. TCP gives an ordered byte stream within one connection; it does not make a distributed business operation exactly-once. A connection can fail after the server commits and before the client receives the response.
+
+A network partition separates nodes into groups that cannot communicate reliably. Nodes may still be running; they cannot know whether a remote node is dead, slow, or unreachable.
+
+During a partition, a system may reject or delay operations to preserve a consistency guarantee, or continue serving selected operations while accepting weaker consistency. The right behavior depends on the operation and its business requirements.
+
+## 8.3 Timeouts and failure detectors
+
+A timeout is a suspicion mechanism, not proof of failure. A short timeout detects failures quickly but can falsely suspect a slow healthy node. A long timeout reduces false suspicions but delays recovery.
+
+In an asynchronous system with unbounded message delays, no timeout can perfectly distinguish a crashed process from a slow one. Heartbeats and phi-accrual-style detectors provide evidence and suspicion, not certainty.
+
+## 8.4 Clocks
+
+Machines have physical clocks, but they are not perfectly synchronized. Clock drift, clock skew, NTP corrections, virtualization, and scheduling pauses all affect timestamps.
+
+- **Wall-clock time:** useful for calendar timestamps, but it can jump and is not a reliable global ordering mechanism.
+- **Monotonic time:** useful for measuring elapsed duration on one machine; readings are not globally comparable across machines.
+
+Use a monotonic clock for timeouts and elapsed durations. Clock synchronization reduces differences but cannot create a perfectly accurate global clock. A timestamp from machine A cannot always establish that an event happened before an event timestamped by machine B.
+
+## 8.5 Process pauses, leases, and fencing
+
+A process can pause because of garbage collection, VM suspension, CPU starvation, swapping, or scheduler delays. A process holding a 10-second lease may pause for 15 seconds. Another process can obtain a new lease, become owner, and start writing. The old process may resume and still believe it owns the resource.
+
+A **fencing token** is a monotonically increasing number issued with each ownership grant. The protected resource must reject writes carrying a token older than the latest accepted token.
+
+~~~text
+Client A receives token 41, then pauses
+Client B receives token 42 and writes
+Storage accepts 42
+Client A resumes and writes with 41
+Storage rejects 41 as stale
+~~~
+
+Issuing tokens without validating them at the storage/resource boundary does not prevent stale writes.
+
+## 8.6 Knowledge and Byzantine faults
+
+A node knows only what it has observed. Acknowledgement from one replica does not necessarily prove that every replica has the write or that the write is durable under every failure model.
+
+Crash-stop and crash-recovery models assume nodes stop or restart but do not intentionally lie. A Byzantine node may send contradictory or malicious messages or behave arbitrarily. Byzantine fault tolerance is a stronger and more expensive problem than tolerating crashes.
+
+## 8.7 System models
+
+| Model | Assumption |
+|---|---|
+| Synchronous | Known upper bounds on message delay and process execution |
+| Partially synchronous | Bounds eventually hold or are unknown during some periods |
+| Asynchronous | No known upper bound on message delay or process speed |
+| Crash-stop | A process may stop permanently |
+| Crash-recovery | A process may stop and later restart |
+| Byzantine | A process may behave arbitrarily |
+
+A distributed algorithm is correct only relative to its assumptions.
+
+### Recall — Chapter 8
+
+1. Why is a timeout not proof that a remote operation failed?
+2. What are the possible explanations for a timed-out RPC?
+3. Why can retrying a payment create a duplicate charge?
+4. What is a network partition?
+5. Why can a failure detector only suspect a node?
+6. Wall clock vs monotonic clock?
+7. Why can clock synchronization not establish perfect global event order?
+8. How can a paused process become a stale lease holder?
+9. What does a fencing token protect, and where must it be checked?
+10. Crash fault vs Byzantine fault?
+11. What distinguishes synchronous, partially synchronous, and asynchronous models?
+
+---
+
+# 9. Consistency and Consensus
+
+This chapter is about ordering operations and making multiple nodes behave as though they share a well-defined history. Similar-sounding guarantees solve different problems.
+
+## 9.1 Linearizability
+
+Linearizability is a consistency guarantee for individual operations on a shared object. Each operation appears to take effect at one instant between invocation and response: its **linearization point**.
+
+It also respects real-time order. If operation A completes before operation B starts, B must observe an order consistent with A happening first.
+
+~~~text
+Client 1: write(x = 1) -------- response
+Client 2:                 read(x) -> 1
+                         ^
+              read starts after write completed
+~~~
+
+A linearizable register behaves as if there were one copy updated atomically, even if the implementation is replicated.
+
+Linearizability is not serializability. Linearizability concerns real-time order of object operations; serializability concerns transaction histories. It does not automatically make a multi-object transaction atomic, and it does not guarantee availability during a partition.
+
+## 9.2 CAP theorem
+
+CAP concerns a distributed data store during a network partition:
+
+- **Consistency:** in the CAP formulation, linearizability.
+- **Availability:** every request received by a non-failing node eventually gets a response.
+- **Partition tolerance:** the system continues operating despite communication failures that separate nodes.
+
+When a partition occurs, a system cannot guarantee both linearizability and availability for all requests. It must reject/delay some operations or respond without the linearizable guarantee. CAP is not a permanent menu of two letters; the practical question is what each operation does during a partition.
+
+## 9.3 Weaker consistency guarantees
+
+Some applications tolerate stale data if useful ordering guarantees are preserved.
+
+- **Read-after-write:** after a client successfully writes a value, its subsequent reads see that write.
+- **Monotonic reads:** once a client has observed a value, it does not later observe an older value.
+- **Consistent prefix:** if a client sees a later write, it also sees all causally preceding writes.
+- **Session guarantees:** read-after-write, monotonic reads, monotonic writes, and writes-follow-reads can be combined for a session.
+
+These improve user experience without requiring every read to be globally linearizable.
+
+## 9.4 Causality and Lamport timestamps
+
+An event A happens before B if:
+1. A and B occur in one process and A is earlier in program order.
+2. A sends a message that B receives.
+3. The relation follows transitively.
+
+If neither A happens before B nor B happens before A, the events are concurrent.
+
+Lamport timestamps respect causality: if A happens before B, timestamp(A) is less than timestamp(B). The converse is not guaranteed. A smaller timestamp does not prove causality. A tie-breaker can create a total order among concurrent events, but it does not make them causally related.
+
+## 9.5 Total order broadcast and replicated state machines
+
+Total order broadcast ensures that all correct nodes deliver the same messages in the same order. It is closely related to consensus: a sequence of consensus decisions can establish an agreed order of messages.
+
+~~~text
+Client commands
+      |
+      v
+Consensus / agreed log order
+      |
+      +------> Replica 1 applies 1, 2, 3
+      +------> Replica 2 applies 1, 2, 3
+      +------> Replica 3 applies 1, 2, 3
+~~~
+
+If replicas start in the same state, execute deterministic commands, and apply the same ordered log, they reach the same state. Nondeterministic behavior such as reading local time or random values independently must be controlled or represented in the replicated command log.
+
+## 9.6 Consensus
+
+Consensus gets nodes to agree on one value under stated failure assumptions.
+
+- **Agreement:** no two nodes decide different values.
+- **Validity:** a decided value satisfies the algorithm's validity rule.
+- **Termination:** every correct node eventually decides, under the algorithm's timing and failure assumptions.
+
+A majority's current opinion is not enough. Nodes can crash at awkward points, messages can be delayed, and a leader can become isolated.
+
+## 9.7 Why two-phase commit is not consensus
+
+Two-phase commit coordinates participants so a transaction commits or aborts.
+
+~~~text
+Coordinator          Participants
+     |                     |
+     |---- PREPARE ------->|
+     |<--- YES / NO -------|
+     |                     |
+     |---- COMMIT/ABORT -->|
+~~~
+
+If participants vote YES, they may have to wait for the coordinator's final decision. If the coordinator fails at the wrong time, participants can remain blocked while holding prepared state.
+
+2PC is an atomic commit protocol, not a general consensus algorithm. It does not by itself solve leader election or replicated log ordering.
+
+## 9.8 Coordination services and fencing
+
+Services such as ZooKeeper and etcd provide coordination primitives: linearizable updates, conditional writes, sessions, watches, and ordered sequence numbers. They are intended for small amounts of critical coordination state, not general high-throughput application data.
+
+A lock service can expire A's session and grant a lock to B while A is paused. A may later resume. The protected storage system must reject A's stale writes, typically using a monotonically increasing fencing token.
+
+### Recall — Chapter 9
+
+1. What is a linearization point?
+2. Why does linearizability respect real-time order?
+3. Linearizability vs serializability?
+4. What does CAP consistency mean?
+5. What happens to linearizable operations during a partition?
+6. Read-after-write vs monotonic reads?
+7. What is happens-before?
+8. Why does a Lamport timestamp not prove causality?
+9. What is total order broadcast?
+10. How does a replicated state machine use an ordered log?
+11. What are agreement, validity, and termination?
+12. Why is 2PC not consensus?
+13. Why must a resource enforce fencing tokens?
+
+---
+
+# 10. Batch Processing
+
+Batch processing takes a bounded input dataset, processes it as a job, and writes output. It is different from serving an interactive request and from continuously processing an unbounded event stream.
+
+## 10.1 Bounded data and pipelines
+
+A batch job has a finite input boundary. Typical workloads include daily aggregation, search-index construction, historical backfills, warehouse transformations, and large reports.
+
+Unix pipelines demonstrate composable dataflow:
+
+~~~bash
+cat access.log | awk '{print $7}' | sort | uniq -c | sort -nr
+~~~
+
+Each process reads records from standard input and writes to standard output. Small tools can be composed, and streaming stages can process data larger than memory. A sort stage generally needs to collect and organize data, often spilling to disk.
+
+## 10.2 MapReduce
+
+MapReduce distributes a batch computation across machines.
+
+~~~text
+Input splits
+    |
+    v
+  Map tasks
+    |
+    v
+Partition + shuffle + sort
+    |
+    v
+ Reduce tasks
+    |
+    v
+ Output files
+~~~
+
+- **Map:** transforms input records into intermediate key/value pairs.
+- **Shuffle:** partitions and transfers records so values for one key reach the same reducer.
+- **Reduce:** combines values for each key.
+
+Example word count: map emits (word, 1); shuffle groups values by word; reduce sums the values. Shuffle is often expensive because it moves data over the network and may spill to disk.
+
+## 10.3 Partitioning, locality, and skew
+
+Input is split into partitions for parallel execution. Scheduling computation near the data can reduce network transfer. A skewed key can send disproportionate data to one reducer, creating a straggler while most tasks finish quickly.
+
+## 10.4 Fault tolerance and side effects
+
+Batch frameworks can rerun tasks because input is durable and task output can be materialized. A task that writes to an external system must control side effects: retries can otherwise duplicate writes.
+
+A common approach is to write temporary output and publish it only when the task or job succeeds.
+
+## 10.5 Joins
+
+- **Sort-merge join:** sort both datasets by join key, then merge matching key ranges. Useful for large inputs and when sorting is already needed.
+- **Broadcast hash join:** distribute a small dataset to every worker, build a local hash table, then scan the large dataset. The small side must fit safely in each worker's memory.
+- **Partitioned hash join:** hash-partition both datasets by join key, then build/probe local hash tables.
+
+Choose based on data size, skew, memory, and existing layout.
+
+## 10.6 Dataflow engines and materialization
+
+A dataflow graph may look like:
+
+~~~text
+Read -> Filter -> Map -> Group -> Join -> Aggregate -> Write
+~~~
+
+Higher-level engines can optimize the graph, pipeline compatible operators, schedule tasks, and manage intermediate data.
+
+- **Materialized intermediate:** written to durable storage; costs I/O but supports recovery, reuse, and inspection.
+- **Pipelined intermediate:** passed directly to the next operator; reduces I/O but couples execution and recovery.
+
+## 10.7 Atomic output publication
+
+A failed job should not leave consumers reading a mixture of old and partially generated output. Write to a new versioned location, validate completion, then atomically update a manifest or pointer to the new version. Keep the previous successful output until publication succeeds.
+
+### Recall — Chapter 10
+
+1. What makes batch input bounded?
+2. Why is throughput often more important than per-record latency?
+3. What do Map, Shuffle, and Reduce do?
+4. Why is shuffle expensive?
+5. How does data locality help?
+6. How does key skew create stragglers?
+7. Why must retried tasks control side effects?
+8. Sort-merge vs broadcast hash join?
+9. Why do dataflow engines pipeline operators?
+10. Materialized vs pipelined intermediate data?
+11. How can a batch job publish output atomically?
+12. Batch vs OLTP vs stream processing?
+
+---
+
+# 11. Stream Processing
+
+Stream processing continuously consumes events and updates derived results. Its input is conceptually unbounded: the system cannot wait for the entire dataset to arrive before producing useful output.
+
+## 11.1 Events and streams
+
+An event is an immutable fact describing something that happened: payment authorized, order shipped, sensor reading received, or account credited. An event differs from a command: a command requests an action; an event records a fact.
+
+An event stream is an append-oriented sequence of records. Events should have stable identity and an evolvable schema.
+
+## 11.2 Messaging systems and event logs
+
+Two broad styles:
+
+- **Direct messaging:** a message is sent to a consumer or queue and may be removed/acknowledged after processing. Useful for distributing work.
+- **Log-based messaging:** events are appended to a durable ordered log. Consumers track offsets and can replay records.
+
+~~~text
+Producer
+   |
+   v
+Partitioned append-only log
+   |
+   +---- Consumer group A (offset 120)
+   +---- Consumer group B (offset 87)
+   +---- Analytics consumer (offset 410)
+~~~
+
+Different consumer groups can independently read the same history. A partition provides an ordered sequence; a topic with multiple partitions does not provide one global total order. Events with the same key are commonly routed to one partition to preserve per-key order, but a hot key can overload that partition.
+
+An offset identifies a consumer's position in a partition.
+
+## 11.3 Delivery semantics and offsets
+
+- **At-most-once:** a message is processed zero or one time; failures can lose work.
+- **At-least-once:** a message is retried until acknowledged or considered complete; failures can cause duplicate processing.
+- **Exactly-once:** meaningful only when its boundary is specified. A system may atomically commit consumed offsets and output state in one transaction. That does not automatically make an arbitrary external side effect exactly-once.
+
+Committing an offset before processing can lose work if the consumer crashes afterward. Committing after processing can cause duplicates if it crashes after the side effect but before the offset commit.
+
+Design consumers to tolerate duplicates. At-least-once delivery plus idempotent processing is a common robust combination. For external effects, use idempotency keys, deduplication, transactional outbox/inbox patterns, or a transaction supported by the destination.
+
+## 11.4 Databases, logs, and Change Data Capture
+
+A database stores current state; a stream records changes or events over time. Change Data Capture (CDC) captures committed database changes and emits them to consumers.
+
+~~~text
+Application transaction
+        |
+        v
+   Database commit
+        |
+        v
+   Database WAL / replication log
+        |
+        v
+     CDC reader
+        |
+        v
+    Event log
+        |
+        +---- Search index
+        +---- Cache updater
+        +---- Analytics
+        +---- Other services
+~~~
+
+Reading the database log can preserve committed change order and avoid repeated table scans. CDC must handle log retention, connector restarts, schema changes, duplicate delivery, deletes, and the boundary between an initial snapshot and ongoing changes.
+
+## 11.5 Event time, ingestion time, and processing time
+
+- **Event time:** when the event occurred at its source.
+- **Ingestion time:** when the system received it.
+- **Processing time:** when the stream processor handled it.
+
+Network delay, retries, buffering, offline devices, and clock skew make these differ. A business aggregation often wants event time, but then it must handle late and out-of-order events.
+
+## 11.6 Windows
+
+An unbounded stream cannot be aggregated as one ever-growing in-memory collection. Windows define finite groups.
+
+- **Tumbling:** fixed-size, non-overlapping windows.
+- **Hopping:** fixed-size windows that advance by a smaller hop interval and overlap.
+- **Sliding:** a continuously moving time interval.
+- **Session:** groups events separated by no more than a configured inactivity gap.
+
+For example, a 10-minute hopping window with a 5-minute hop overlaps adjacent windows, so an event may belong to more than one window.
+
+## 11.7 Watermarks and late events
+
+A watermark is the processor's estimate that events earlier than a particular event-time boundary are unlikely to arrive.
+
+A watermark is not proof that no older event can ever arrive. It is a progress estimate based on source behavior and configured assumptions.
+
+Strategies for late events include waiting longer before finalizing, allowing a grace period, emitting corrected results, routing very late events to a side output for repair, or dropping them when business requirements allow it. Watermarks trade result freshness against completeness.
+
+## 11.8 Stream joins
+
+- **Stream-stream join:** correlates events from two streams within a time interval, such as order-created and payment-authorized for the same order. The processor retains state to match events that arrive later.
+- **Stream-table join:** enriches an event using table state, such as adding a customer's current segment to a purchase. The result depends on which table version is visible at processing time.
+- **Table-table join:** maintains a joined view as either input table changes; updates may add, change, or retract output rows.
+
+If historical correctness matters, a stream-table join may need versioned or temporal table semantics.
+
+## 11.9 Stateful processing and checkpoints
+
+Aggregations, joins, deduplication, and pattern detection require state. State must be partitioned, checkpointed or otherwise recoverable, and expired when no longer needed. Unbounded state creates unbounded storage and recovery costs.
+
+A consistent checkpoint coordinates:
+- Input offsets.
+- Operator state.
+- Output or commit position.
+
+If state is checkpointed at one point but offsets are committed at another, recovery can skip events or apply them twice. For external outputs, use transactional sinks or idempotent writes. Checkpointing alone does not make an arbitrary external side effect exactly-once.
+
+## 11.10 Materialized views
+
+A stream processor can incrementally maintain a derived view, such as orders by status, a search index, fraud signals, or an inventory projection. A materialized view is derived state: it may lag behind the source and may need rebuilding from an event log or database snapshot.
+
+## 11.11 Batch vs stream processing
+
+| Dimension | Batch | Stream |
+|---|---|---|
+| Input | Bounded dataset | Unbounded event sequence |
+| Execution | Finite job | Continuous operators |
+| Output | Usually after job/stage completion | Incremental results |
+| Latency | Seconds to hours, workload-dependent | Often milliseconds to seconds |
+| Recovery | Rerun tasks from durable input | Restore state/checkpoint and replay |
+| Time semantics | Dataset fields | Event time, processing time, watermarks |
+| State | Often intermediate job state | Long-lived operator state |
+| Typical use | Backfill, historical aggregation | Monitoring, live projections, alerts |
+
+Batch and stream are complementary. Batch can recompute authoritative historical results; stream processing can maintain low-latency incremental views.
+
+## 11.12 Lambda and Kappa architectures
+
+**Lambda architecture** uses both a batch layer and a speed/stream layer. The batch layer can recompute a complete view while the speed layer provides fresh updates; a serving layer combines or reconciles them. The cost is duplicated logic and the need to merge results consistently.
+
+**Kappa architecture** uses a stream-processing system as the primary model. Historical data is replayed through the same pipeline when rebuilding a view. This can simplify logic, but replay requires retained history, sufficient throughput, and careful output/state versioning.
+
+Neither is universally best. Choose based on replay requirements, data volume, operational complexity, and latency targets.
+
+## 11.13 Practical design checklist
+
+- Define event identity and schema evolution.
+- Choose the partition key and required ordering scope.
+- Specify delivery semantics and the exact exactly-once boundary.
+- Make duplicate handling explicit.
+- Choose event-time or processing-time semantics.
+- Define window type, allowed lateness, and watermark behavior.
+- Bound state with retention and cleanup rules.
+- Make checkpoint and sink behavior consistent.
+- Plan replay, backfill, and schema migration.
+- Monitor consumer lag, processing latency, late-event rate, checkpoint duration, and state size.
+
+### Recall — Chapter 11
+
+1. Event vs command?
+2. Direct messaging vs a durable append-only log?
+3. What ordering does one partition provide?
+4. Why can offset commits lead to loss or duplicates?
+5. At-most-once vs at-least-once?
+6. What is the boundary of an exactly-once guarantee?
+7. What is CDC, and why can reading a database log be better than polling?
+8. Event time vs ingestion time vs processing time?
+9. Tumbling vs hopping vs session windows?
+10. What is a watermark, and why is it not proof no older event can arrive?
+11. How should a processor handle late events?
+12. Stream-stream vs stream-table join?
+13. Why do stream processors need durable state?
+14. What must a consistent checkpoint coordinate?
+15. Why does checkpointing not guarantee exactly-once external effects?
+16. Batch vs stream processing?
+17. Lambda vs Kappa architecture?
+
+---
+
+# 12. Cross-chapter connections (updated)
+
+## 12.1 Storage, replication, partitioning, and transactions
+
+~~~text
+Logical database
+     |
+     +-- Storage engine: B-tree / LSM / WAL / indexes
+     +-- Replication: copies and propagation
+     +-- Partitioning: distributes subsets of data
+     +-- Transactions: atomicity and concurrency correctness
+     +-- Coordination: ordering / consensus / failure assumptions
+~~~
+
+A replicated database still needs a local storage engine. A partitioned database may replicate each partition. Transactions may be local to one partition or require cross-partition coordination.
+
+## 12.2 Failure detection vs consensus
+
+A timeout can make a node suspect that a leader failed. It cannot prove the leader is dead. Consensus/coordination is needed to safely establish a new owner or ordered decision; fencing protects the resource from a stale former owner.
+
+## 12.3 Linearizability vs serializability
+
+- Linearizability: individual operations respect real-time order.
+- Serializability: a transaction history is equivalent to some serial execution.
+- Strict serializability: serializability plus real-time ordering of transactions.
+
+These are related but not interchangeable guarantees.
+
+## 12.4 Causality vs total order
+
+Causality orders events that depend on one another. A total order places every pair of events in an order, including concurrent events. A tie-breaker can create a total order without proving a causal relationship.
+
+## 12.5 Database state vs event log
+
+A database table represents current state. An event log represents a sequence of changes/facts. CDC connects them by publishing committed database changes. A stream processor can consume those changes to maintain derived views.
+
+## 12.6 Delivery guarantees vs business correctness
+
+At-least-once delivery can be correct when consumers are idempotent. Exactly-once processing inside a stream engine does not automatically make a multi-service business workflow exactly-once. The guarantee must include the state and side effects that matter.
+
+## 12.7 Batch vs stream
+
+Batch recomputes over a bounded dataset; stream processing incrementally updates results as events arrive. A durable log can let a stream processor replay history, connecting streaming with historical recomputation.
+
+---
+
+# 13. High-value comparisons (updated)
+
+| Do not confuse | Difference |
+|---|---|
+| Fault vs failure | Component deviation vs system-level inability to provide service |
+| Latency vs throughput | Time per operation vs work per unit time |
+| Average vs p99 | Central tendency vs tail behavior |
+| Relational vs document | Relationship/join-oriented model vs aggregate-oriented document model |
+| Wide-column vs column store | Distributed data model vs physical analytical layout |
+| Schema-on-write vs schema-on-read | Validate before storage vs interpret at read time |
+| Hash index vs SSTable | Key-to-location map vs sorted immutable file |
+| SSTable vs LSM | File structure vs complete log-structured storage design |
+| B-tree vs LSM | Page updates vs immutable files and compaction |
+| WAL vs replication log | Local recovery log vs propagation of changes to replicas (may share implementation) |
+| Encoding vs compression | Representation vs reducing byte count |
+| UTF-8 vs JSON | Character encoding vs data format |
+| JSON vs BSON | Text document vs typed binary document |
+| Protobuf vs Avro | Tagged fields with field numbers vs schema-driven writer/reader resolution |
+| Backward vs forward compatibility | New reader reads old data vs old reader reads new data |
+| Replication vs partitioning | Multiple copies vs different subsets |
+| Key-range vs hash partitioning | Preserves key order/locality vs distributes keys by hash |
+| Local vs global secondary index | Per-partition index/scatter-gather vs index partitioned by indexed term |
+| Quorum vs conflict resolution | Replica participation/overlap vs deciding between versions |
+| Read repair vs anti-entropy | Repair during reads vs background synchronization |
+| Read skew vs lost update | Inconsistent observations vs overwritten modification |
+| Lost update vs write skew | Same object overwritten vs different objects violate shared invariant |
+| Non-repeatable vs phantom read | Existing row changes vs predicate result set changes |
+| Snapshot isolation vs serializable | Consistent snapshot vs equivalent to serial execution |
+| MVCC vs isolation level | Versioning technique vs promised concurrency behavior |
+| 2PL vs 2PC | Locking/concurrency control vs distributed atomic commit |
+| Predicate lock vs row lock | Protects a condition/range vs existing row |
+| 2PL vs SSI | Blocks conflicts vs tracks dependencies and aborts |
+| Local transaction vs saga | Atomic DB boundary vs multi-step distributed workflow with compensation |
+| Timeout vs failure | Caller stopped waiting vs remote operation definitely did not happen |
+| Wall clock vs monotonic clock | Calendar timestamp vs elapsed-time measurement |
+| Lease vs fencing token | Time-bounded ownership claim vs resource-enforced stale-owner protection |
+| Linearizability vs serializability | Real-time order of object operations vs serial-equivalent transaction history |
+| Causality vs total order | Dependency relation vs ordering every pair of events |
+| Consensus vs 2PC | Agreement on a value/order vs atomic commit among participants |
+| Event vs command | Fact that happened vs request for an action |
+| Event time vs processing time | Source occurrence time vs processor handling time |
+| Watermark vs guarantee | Estimated event-time progress vs proof no older event can arrive |
+| At-least-once vs exactly-once | Possible duplicates vs one effect within a clearly defined atomic boundary |
+| Batch vs stream | Bounded finite computation vs continuous computation over events |
+| Stream log vs materialized view | Durable event history vs derived current state |
+| Stream-stream vs stream-table join | Correlates two event flows vs enriches events from table state |
+| Lambda vs Kappa | Separate batch and speed paths vs stream-first replay architecture |
+
+---
+
+# 14. Rapid recall questions (Chapters 8–11)
+
+## Chapter 8 — Distributed systems trouble
+
+105. Why is partial failure difficult?
+106. What does a timeout tell the caller?
+107. Why are retries unsafe without idempotency?
+108. What is a network partition?
+109. Why can failure detectors only suspect?
+110. Wall clock vs monotonic clock?
+111. What is clock skew?
+112. Why can a process pause invalidate a lease assumption?
+113. What is a fencing token?
+114. Crash-stop vs crash-recovery vs Byzantine?
+115. What assumptions are made by synchronous and asynchronous models?
+
+## Chapter 9 — Consistency and consensus
+
+116. What is linearizability?
+117. What is a linearization point?
+118. Linearizability vs serializability?
+119. What does CAP consistency mean?
+120. What is read-after-write consistency?
+121. What are monotonic reads?
+122. What is happens-before?
+123. Why do Lamport timestamps not prove causality?
+124. What is total order broadcast?
+125. What is a replicated state machine?
+126. Agreement vs validity vs termination?
+127. Why is 2PC not consensus?
+128. Why does a lock require fencing at the protected resource?
+
+## Chapter 10 — Batch processing
+
+129. What is a bounded input?
+130. Explain Map, Shuffle, and Reduce.
+131. Why is shuffle expensive?
+132. What is data locality?
+133. How does skew create stragglers?
+134. Why must retried tasks control side effects?
+135. Sort-merge vs broadcast hash join?
+136. Materialized vs pipelined intermediate output?
+137. How can batch output be published atomically?
+138. Batch vs OLTP vs stream processing?
+
+## Chapter 11 — Stream processing
+
+139. What is an event stream?
+140. Direct messaging vs log-based messaging?
+141. What ordering does a partition provide?
+142. Why can offset commits lead to loss or duplicates?
+143. At-most-once vs at-least-once?
+144. What is the boundary of an exactly-once guarantee?
+145. What is CDC?
+146. Event time vs ingestion time vs processing time?
+147. Tumbling vs hopping vs session windows?
+148. What is a watermark?
+149. How are late events handled?
+150. Stream-stream vs stream-table join?
+151. Why do stream processors need durable state?
+152. What must a consistent checkpoint coordinate?
+153. Why does checkpointing not guarantee exactly-once external effects?
+154. Batch vs stream processing?
+155. Lambda vs Kappa architecture?
+
+---
+
+# 15. Final mental map (Chapters 1–11)
+
+~~~text
+DATA-INTENSIVE APPLICATIONS
+|
++-- 1. Foundations
+|     +-- Reliability / faults / failure
+|     +-- Scalability / load / latency / throughput
+|     +-- Maintainability
+|
++-- 2. Data models
+|     +-- Relational / joins / normalization
+|     +-- Document / aggregate
+|     +-- Key-value / wide-column / graph
+|     +-- Declarative queries / MapReduce
+|
++-- 3. Storage
+|     +-- Hash index / append-only log
+|     +-- SSTable / LSM / compaction / Bloom filter
+|     +-- B-tree / WAL / secondary index
+|     +-- Row store / column store / OLTP / OLAP
+|
++-- 4. Encoding
+|     +-- JSON / UTF-8 / BSON
+|     +-- Protobuf / Thrift / Avro
+|     +-- Schema evolution / compatibility
+|     +-- Database / RPC / message dataflow
+|
++-- 5. Replication
+|     +-- Single-leader / multi-leader / leaderless
+|     +-- Lag / read guarantees / failover / split brain
+|     +-- Quorum / versions / conflict resolution
+|     +-- Read repair / anti-entropy / Merkle / hints
+|
++-- 6. Partitioning
+|     +-- Key-range / hash
+|     +-- Skew / hot keys
+|     +-- Local/global indexes
+|     +-- Rebalancing / consistent hashing
+|
++-- 7. Transactions
+|     +-- ACID / single vs multi-object
+|     +-- Dirty read/write / skew / lost update / phantom
+|     +-- Read Committed / Snapshot Isolation / MVCC
+|     +-- Serializability / serial execution / 2PL / SSI
+|
++-- 8. Distributed systems trouble
+|     +-- Partial failure / unreliable network
+|     +-- Timeouts / failure detectors / partitions
+|     +-- Clocks / process pauses / leases
+|     +-- Fencing / Byzantine faults / system models
+|
++-- 9. Consistency and consensus
+|     +-- Linearizability / CAP / session guarantees
+|     +-- Happens-before / causality / total order
+|     +-- Consensus / replicated state machines
+|     +-- 2PC / coordination services / fencing
+|
++-- 10. Batch processing
+|     +-- Bounded input / Unix pipelines
+|     +-- Map / shuffle / reduce
+|     +-- Joins / data locality / skew
+|     +-- Dataflow / materialization / atomic output
+|
++-- 11. Stream processing
+      +-- Events / messaging / durable logs / offsets
+      +-- Delivery semantics / idempotency / CDC
+      +-- Event time / processing time / windows / watermarks
+      +-- Stream joins / state / checkpoints
+      +-- Materialized views / Lambda / Kappa
+~~~
+
+## Final recall rules (updated)
+
+19. **Distributed systems:** a timeout is suspicion, not proof; partial failure is unavoidable.
+20. **Clocks:** wall clocks can skew; use monotonic clocks for elapsed time and fencing for stale owners.
+21. **Linearizability:** operations appear atomic in an order consistent with real time.
+22. **Consensus:** nodes agree on one value/order under explicit failure and timing assumptions.
+23. **2PC:** atomic commit protocol, not a general consensus algorithm.
+24. **Batch:** bounded input, parallel tasks, shuffle, and durable output.
+25. **Stream:** unbounded events, incremental state, event-time semantics, and replay.
+26. **Exactly-once:** always state the boundary; idempotency is essential for external side effects.
+27. **CDC:** database log changes can feed independent consumers and derived views.
+28. **Watermarks:** estimate event-time progress; late events still need a policy.
+29. **Batch and stream:** complementary tools; batch recomputes, streams update incrementally.
 
 > **Use this guide to reconstruct the concepts. Return to DDIA when you need the full derivation, implementation details, or examples beyond this revision scope.**
