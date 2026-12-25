@@ -8,7 +8,7 @@
 
 ---
 
-# 0. The mental model of the first seven chapters
+# 0. The mental model of the first eleven chapters
 
 A data-intensive application is one where the central challenge is managing data: storing it, retrieving it, moving it, processing it, and keeping it correct as load and failures increase.
 
@@ -37,6 +37,18 @@ Partitioning — how is data spread across machines?
         |
         v
 Transactions — how are concurrent changes kept correct?
+        |
+        v
+Distributed systems — what happens when communication and timing fail?
+        |
+        v
+Consistency and consensus — how do nodes agree on a history?
+        |
+        v
+Batch processing — how are bounded datasets processed?
+        |
+        v
+Stream processing — how are unbounded event flows processed?
 ```
 
 Keep these questions separate:
